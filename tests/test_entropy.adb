@@ -7,6 +7,9 @@ with Ada.Command_Line;
 with Interfaces;     use Interfaces;
 with SPARKEntropy;   use SPARKEntropy;
 with SPARKEntropy.Health;
+with SPARKEntropy.Noise;
+with Keccak.Types;
+with SHAKE;
 
 procedure Test_Entropy is
    State : Entropy_State;
@@ -97,6 +100,36 @@ procedure Test_Entropy is
       end loop;
       Check ("Lag: distinct deltas never predicted", St = Healthy);
 
+      --  ENT-H1: 0-entropy periodic sequences (period 3 and period 5,
+      --  coprime to Lag_History = 8) MUST be caught by relative-lag
+      --  predictors (lag 3 / lag 5) and trigger Permanent failure.
+      declare
+         Saw_Interm : Boolean := False;
+         Saw_Perm   : Boolean := False;
+         Pat3       : constant array (0 .. 2) of U64 := (100, 200, 300);
+         Pat5       : constant array (0 .. 4) of U64 := (11, 22, 33, 44, 55);
+      begin
+         Health.Reset_Health (S);
+         for I in 0 .. 8 + 200 loop
+            Health.Update_Lag (S, Pat3 (I mod 3), St);
+            if St = Intermittent then Saw_Interm := True; end if;
+            if St = Permanent then Saw_Perm := True; end if;
+         end loop;
+         Check ("ENT-H1: Lag detects period-3 deterministic sequence (Intermittent + Permanent)",
+                Saw_Interm and then Saw_Perm);
+
+         Saw_Interm := False;
+         Saw_Perm   := False;
+         Health.Reset_Health (S);
+         for I in 0 .. 8 + 200 loop
+            Health.Update_Lag (S, Pat5 (I mod 5), St);
+            if St = Intermittent then Saw_Interm := True; end if;
+            if St = Permanent then Saw_Perm := True; end if;
+         end loop;
+         Check ("ENT-H1: Lag detects period-5 deterministic sequence (Intermittent + Permanent)",
+                Saw_Interm and then Saw_Perm);
+      end;
+
       --  Combined verdict is the worst of the three
       Health.Reset_Health (S);
       for I in 1 .. 179 loop
@@ -145,6 +178,76 @@ begin
    end loop;
    Check ("Generate: no intermittent reset in 5 blocks", Intermittent_Resets (State) = 0);
    Check ("Generate: health Healthy", Last_Health (State) = Healthy);
+
+   --  ENT-H2: Re-Init on a state with stale Timer_GCD / Prev_Delta* MUST reset
+   --  Timer_GCD before Measure_Jitter so re-Init succeeds and computes a fresh GCD.
+   declare
+      Re_State : Entropy_State;
+      Re_OK    : Boolean;
+   begin
+      Re_State.Timer_GCD := 1_000_000_000;
+      Re_State.Prev_Time := 123_456_789;
+      Re_State.Prev_Delta := 999_999;
+      Re_State.Prev_Delta2 := 999_999;
+      Init (Re_State, Re_OK);
+      Check ("ENT-H2: Init resets stale Timer_GCD/Prev_Delta* and succeeds",
+             Re_OK and then Re_State.Timer_GCD < 1_000_000_000);
+   end;
+
+   --  ENT-M1: Compute_Delta handles 64-bit wraparound and rejects backward jumps
+   Check ("ENT-M1: Compute_Delta normal delta",
+          Noise.Compute_Delta (100, 150) = 50);
+   Check ("ENT-M1: Compute_Delta 64-bit wraparound",
+          Noise.Compute_Delta (U64'Last - 9, 5) = 15);
+   Check ("ENT-M1: Compute_Delta backward jump -> 0 (stuck)",
+          Noise.Compute_Delta (1000, 900) = 0);
+
+   --  ENT-M1: State.Mem carries non-zero bytes after Generate
+   declare
+      Any_NZ : Boolean := False;
+   begin
+      for B of State.Mem loop
+         if B /= 0 then
+            Any_NZ := True;
+            exit;
+         end if;
+      end loop;
+      Check ("ENT-M1: Memory_Walk populates non-zero State.Mem", Any_NZ);
+   end;
+
+   --  ENT-R6-M1: Forward secrecy / backtracking resistance: squeezing a copy
+   --  of State.Pool right after Generate MUST NOT reproduce the last output!
+   declare
+      Pool_Copy : SHAKE.SHAKE256.Context := State.Pool;
+      Replayed  : Keccak.Types.Byte_Array (1 .. 32);
+      Matches   : Boolean := True;
+   begin
+      SHAKE.SHAKE256.Extract (Pool_Copy, Replayed);
+      for I in 0 .. 31 loop
+         if Byte (Replayed (I + 1)) /= Buf (I) then
+            Matches := False;
+            exit;
+         end if;
+      end loop;
+      Check ("ENT-R6-M1: Generate ratchets State.Pool (no backtracking replay)",
+             not Matches);
+   end;
+
+   --  ENT-M2: Sanitize zeroes Mem, Jitter_State, Xo, Timer_GCD, Initialized
+   Sanitize (State);
+   declare
+      All_Z : Boolean := not State.Initialized and then State.Timer_GCD = 0
+                         and then State.Xo.S0 = 0 and then State.Xo.S1 = 0
+                         and then State.Xo.S2 = 0 and then State.Xo.S3 = 0;
+   begin
+      for B of State.Mem loop
+         if B /= 0 then All_Z := False; exit; end if;
+      end loop;
+      for W of State.Jitter_State loop
+         if W /= 0 then All_Z := False; exit; end if;
+      end loop;
+      Check ("ENT-M2: Sanitize zeroes all entropy state", All_Z);
+   end;
 
    if Fail > 0 then
       Put_Line ("FAIL:" & Fail'Image & " checks");
